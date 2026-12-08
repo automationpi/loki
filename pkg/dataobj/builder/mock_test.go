@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -71,8 +72,12 @@ func (m *mockBuilder) GetEstimatedSize() int {
 	return m.builder.GetEstimatedSize()
 }
 
+func (m *mockBuilder) GetEstimatedHeapSize() int {
+	return m.builder.GetEstimatedHeapSize()
+}
+
 func (m *mockBuilder) IsFull() bool {
-	return m.full || m.builder.IsFull()
+	return m.full || m.builder.IsTargetSizeReached()
 }
 
 func (m *mockBuilder) FlushAndSort(ctx context.Context) (*dataobj.Object, io.Closer, error) {
@@ -401,11 +406,14 @@ func (m *fixedCountMultiBuilder) Reset(flushOffset int64) {
 	m.MultiObjectBuilder.Reset(flushOffset)
 }
 
+// noLimits never reports a group of builders as full.
+var noLimits = MultiObjectBuilderLimits{BufferedBytes: math.MaxInt, BufferedHeap: math.MaxInt}
+
 // newTestMultiBuilder returns a multiBuilder backed by real per-ToC
 // builders, suitable for driving the processor in tests.
 func newTestMultiBuilder() *mockMultiBuilder {
 	return &mockMultiBuilder{
-		MultiObjectBuilder: NewMultiObjectBuilder(newTestBuilderFactory(), int(testBuilderCfg.TargetObjectSize), newTestWatermarks(), testOverrides{}),
+		MultiObjectBuilder: NewMultiObjectBuilder(newTestBuilderFactory(), bufferLimits(testBuilderCfg), newTestWatermarks(), testOverrides{}),
 	}
 }
 

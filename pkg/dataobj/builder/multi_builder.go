@@ -40,6 +40,7 @@ type MultiObjectBuilder struct {
 	buildersByToc    map[tocKey]*tocScopedBuilders
 	builderFactory   builderFactory
 	maxBufferedBytes int
+	maxBufferedHeap  int
 	watermarks       *watermarkCache
 	overrides        TenantOverrides
 	// cutoffByTenant holds the retention cutoff of each tenant that Append saw
@@ -122,6 +123,17 @@ func (t *tocScopedBuilders) all() []classedBuilder {
 	return result
 }
 
+func (t *tocScopedBuilders) estimatedHeapSize() int {
+	size := 0
+	if t.inTime != nil {
+		size += t.inTime.GetEstimatedHeapSize()
+	}
+	if t.late != nil {
+		size += t.late.GetEstimatedHeapSize()
+	}
+	return size
+}
+
 func (t *tocScopedBuilders) estimatedSize() int {
 	size := 0
 	if t.inTime != nil {
@@ -133,10 +145,19 @@ func (t *tocScopedBuilders) estimatedSize() int {
 	return size
 }
 
+// MultiObjectBuilderLimits are the limits of a [MultiObjectBuilder] across all
+// its builders.
+type MultiObjectBuilderLimits struct {
+	// BufferedBytes limits the sum of the size estimates of all builders.
+	BufferedBytes int
+	// BufferedHeap limits the sum of the estimated heap of the log records
+	// that all builders buffer.
+	BufferedHeap int
+}
+
 // NewMultiObjectBuilder creates a builder group. It keeps the builders of each
-// ToC (tenant and window). maxBufferedBytes is the combined upper bound across
-// all builders. The group drops the records that the ToC watermarks already
-// cover.
+// ToC (tenant and window). The group drops the records that the ToC watermarks
+// already cover.
 //
 // The group puts a line in a separate builder if its record reached Kafka more
 // than the late threshold of the tenant after the line timestamp. It drops a
@@ -144,13 +165,14 @@ func (t *tocScopedBuilders) estimatedSize() int {
 // unless the period is 0 or less. It reads the late threshold for each
 // record. It computes the retention cutoff once for each tenant between two
 // calls to Reset, so the cutoff does not move in the middle of an object.
-func NewMultiObjectBuilder(builderFactory builderFactory, maxBufferedBytes int, watermarks *watermarkCache, overrides TenantOverrides) *MultiObjectBuilder {
+func NewMultiObjectBuilder(builderFactory builderFactory, limits MultiObjectBuilderLimits, watermarks *watermarkCache, overrides TenantOverrides) *MultiObjectBuilder {
 	return &MultiObjectBuilder{
 		watermarks:       watermarks,
 		buildersByToc:    make(map[tocKey]*tocScopedBuilders),
 		cutoffByTenant:   make(map[string]time.Time),
 		builderFactory:   builderFactory,
-		maxBufferedBytes: maxBufferedBytes,
+		maxBufferedBytes: limits.BufferedBytes,
+		maxBufferedHeap:  limits.BufferedHeap,
 		overrides:        overrides,
 		now:              time.Now,
 	}
@@ -299,15 +321,28 @@ func (m *MultiObjectBuilder) appendTo(builder *logsBuilder, kind string, toc toc
 	return true, nil
 }
 
-// IsFull reports whether the combined buffered size across all builders has
-// exceeded the configured target object size.
+// IsFull reports whether the sum of the size estimates of all builders exceeds
+// the limit on bytes, or the sum of their estimated heap exceeds the limit on
+// the heap.
 //
-// We intentionally compare the *sum* (rather than each individual builder's
-// IsFull) so that a partition that receives records spanning many tenants and
-// windows is still bounded to roughly MaxBufferedBytes of buffered memory,
-// rather than K*MaxBufferedBytes.
+// The second check covers small records. Their heap is much larger than their
+// size estimate.
+//
+// IsFull compares sums, not the IsFull of each builder. A partition with
+// records for many tenants and windows then stays near the limits, not K times
+// above them.
 func (m *MultiObjectBuilder) IsFull() bool {
-	return m.GetEstimatedSize() > m.maxBufferedBytes
+	return m.GetEstimatedSize() > m.maxBufferedBytes || m.GetEstimatedHeapSize() > m.maxBufferedHeap
+}
+
+// GetEstimatedHeapSize returns the combined estimated heap of the buffered
+// log records of all builders.
+func (m *MultiObjectBuilder) GetEstimatedHeapSize() int {
+	size := 0
+	for _, t := range m.buildersByToc {
+		size += t.estimatedHeapSize()
+	}
+	return size
 }
 
 // IsEmpty reports whether no builder holds a record. A builder enters the map

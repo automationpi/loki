@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -512,6 +511,8 @@ type fixedSizeBuilder struct {
 
 func (b *fixedSizeBuilder) GetEstimatedSize() int { return b.size }
 
+func (b *fixedSizeBuilder) GetEstimatedHeapSize() int { return 0 }
+
 func (b *fixedSizeBuilder) GetEarliestRecordTime() time.Time { return time.Time{} }
 
 // fixedSizeBuilders returns one [fixedSizeBuilder] per name, in the given
@@ -695,7 +696,7 @@ func TestFlushCommitter_LateLogs(t *testing.T) {
 	}
 	newBuilders := func(t *testing.T) []*tocScopedBuilders {
 		t.Helper()
-		m := NewMultiObjectBuilder(newTestBuilderFactory(), math.MaxInt, newTestWatermarks(), constThreshold(testLateThreshold))
+		m := NewMultiObjectBuilder(newTestBuilderFactory(), noLimits, newTestWatermarks(), constThreshold(testLateThreshold))
 		for i, tenant := range []string{"a", "b"} {
 			_, err := m.Append(t.Context(), tenant, lateAndFreshStream(rec, tenant), rec, int64(i))
 			require.NoError(t, err)

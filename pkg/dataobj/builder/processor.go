@@ -38,8 +38,12 @@ type multiBuilder interface {
 // A logsBuilder allows mocking of [logsobj.Builder] in tests.
 type logsBuilder interface {
 	Append(stream logproto.Stream, recTime time.Time) error
+	// GetEstimatedSize returns the estimated size in bytes of the encoded
+	// object, after compression.
 	GetEstimatedSize() int
-	IsFull() bool
+	// GetEstimatedHeapSize returns the estimated heap in bytes of the log
+	// records that the builder buffers before it encodes them.
+	GetEstimatedHeapSize() int
 	FlushAndSort(ctx context.Context) (*dataobj.Object, io.Closer, error)
 	TimeRange() dataobj.TimeRange
 	GetEarliestRecordTime() time.Time

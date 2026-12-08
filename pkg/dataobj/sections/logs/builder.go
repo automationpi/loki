@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/client_golang/prometheus"
@@ -180,6 +181,9 @@ type Builder struct {
 	records     []Record // Buffered records to flush to a group.
 	recordsSize int      // Byte size of all buffered records (uncompressed).
 
+	// recordsHeapSize is the estimated heap in bytes of the buffered records.
+	recordsHeapSize int
+
 	stripes                 []*table // In-progress section; flushed with [mergeTables] into a single table.
 	stripeBuffer            tableBuffer
 	stripesUncompressedSize int // Estimated byte size of all elements in stripes (uncompressed).
@@ -218,6 +222,7 @@ func (b *Builder) Append(entry Record) {
 
 	b.records = append(b.records, entry)
 	b.recordsSize += recordSize(entry)
+	b.recordsHeapSize += recordHeapSize(entry)
 
 	// Shortcut for when logs are appending in strict sort order.
 	// We skip building temporarily compressed stripes in favour of a speed
@@ -238,6 +243,36 @@ const RecordOverhead = 9
 
 func recordSize(record Record) int {
 	return RecordOverhead + int(record.UncompressedSize())
+}
+
+// heapOverheadPerRecord is the heap in bytes that [recordHeapSize] adds to
+// each record on top of its lengths. It covers the allocator rounding of the
+// line and of the labels, and the spare capacity of the records slice. It is
+// high on purpose, so the estimate does not undercount.
+const heapOverheadPerRecord = 64
+
+// recordHeapSize estimates the heap in bytes that a buffered record holds: the
+// [Record] struct, the line, the label names and values, and a fixed overhead.
+// The estimate ignores SchemaKey, because the records of a stream share it.
+func recordHeapSize(record Record) int {
+	size := int(unsafe.Sizeof(record)) + len(record.Line) + heapOverheadPerRecord
+	record.Metadata.Range(func(l labels.Label) {
+		size += len(l.Name) + len(l.Value)
+	})
+	return size
+}
+
+// EstimatedHeapSize returns the estimated heap in bytes of the buffered
+// records.
+//
+// It counts the Record structs, the lines, the metadata and an overhead for
+// each record. It is much larger than UncompressedSize for small records,
+// because UncompressedSize counts bytes of content and not allocator overhead.
+//
+// The estimate drops to zero after a flush, although the records slice keeps
+// its capacity. It excludes stripes and encoded sections.
+func (b *Builder) EstimatedHeapSize() int {
+	return b.recordsHeapSize
 }
 
 func (b *Builder) flushRecords(encLevel zstd.EncoderLevel) {
@@ -266,6 +301,7 @@ func (b *Builder) flushRecords(encLevel zstd.EncoderLevel) {
 
 	b.records = sliceclear.Clear(b.records)
 	b.recordsSize = 0
+	b.recordsHeapSize = 0
 }
 
 func (b *Builder) flushSection() *table {
@@ -467,6 +503,7 @@ func (b *Builder) Reset() {
 
 	b.records = sliceclear.Clear(b.records)
 	b.recordsSize = 0
+	b.recordsHeapSize = 0
 
 	b.stripes = sliceclear.Clear(b.stripes)
 	b.stripeBuffer.Reset()

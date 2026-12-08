@@ -40,10 +40,12 @@ import (
 var (
 	// A builder configuration to be used in tests.
 	testBuilderCfg = logsobj.BuilderBaseConfig{
-		TargetPageSize:          2048,
-		MaxPageRows:             10,
-		TargetObjectSize:        1 << 22, // 4 MiB
-		TargetSectionSize:       1 << 22, // 4 MiB
+		TargetPageSize:    2048,
+		MaxPageRows:       10,
+		TargetObjectSize:  1 << 22, // 4 MiB
+		TargetSectionSize: 1 << 22, // 4 MiB
+		// EstimatedCompressionRatio stays zero. The heap limit counts a ratio
+		// below one as one.
 		BufferSize:              2048 * 8,
 		SectionStripeMergeLimit: 2,
 	}
@@ -132,6 +134,30 @@ func TestProcessor_FlushesWhenBuilderFull(t *testing.T) {
 		require.NotEqual(t, flushedAt, proc.firstRecordProcessedAt)
 		require.Equal(t, time.Now(), proc.firstRecordProcessedAt)
 		require.Equal(t, time.Now(), proc.lastRecordProcessedAt)
+	})
+}
+
+func TestProcessor_FlushesWhenBufferedHeapExceedsLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			ctx            = t.Context()
+			reg            = prometheus.NewRegistry()
+			m              = newTestMultiBuilder()
+			flushCommitter = &mockFlushCommitter{}
+			proc           = newProcessor(m, nil, flushCommitter, testOverrides{}, 5*time.Minute, 30*time.Minute, 0, log.NewNopLogger(), reg)
+		)
+		startTestFlushLoop(ctx, t, proc)
+		m.maxBufferedHeap = 1
+
+		require.NoError(t, proc.processRecord(ctx, newTestRecord(t, "tenant", time.Now())))
+		require.Equal(t, 0, flushCommitter.flushes)
+		require.Positive(t, m.GetEstimatedHeapSize())
+
+		require.NoError(t, proc.processRecord(ctx, newTestRecord(t, "tenant", time.Now())))
+
+		synctest.Wait()
+		require.Equal(t, 1, flushCommitter.flushes)
+		require.Equal(t, flushReasonBuilderFull, flushCommitter.lastReason)
 	})
 }
 
@@ -733,7 +759,7 @@ func flushSerially(t *testing.T, recordsByFlush [][]*kgo.Record) (map[string][]b
 	decoder, err := kafka.NewDecoder()
 	require.NoError(t, err)
 
-	m := NewMultiObjectBuilder(stack.factory, stack.targetSize, stack.watermarks, testOverrides{})
+	m := NewMultiObjectBuilder(stack.factory, MultiObjectBuilderLimits{BufferedBytes: stack.targetSize, BufferedHeap: math.MaxInt}, stack.watermarks, testOverrides{})
 	for _, records := range recordsByFlush {
 		for _, rec := range records {
 			stream, err := decoder.DecodeWithoutLabels(rec.Value)
@@ -760,7 +786,7 @@ func runWithRealStack(t *testing.T, recordsByFlush [][]*kgo.Record) (map[string]
 		stack   = newRealStack(t)
 		records = make(chan *kgo.Record)
 		m       = &fixedCountMultiBuilder{
-			MultiObjectBuilder: NewMultiObjectBuilder(stack.factory, stack.targetSize, stack.watermarks, testOverrides{}),
+			MultiObjectBuilder: NewMultiObjectBuilder(stack.factory, MultiObjectBuilderLimits{BufferedBytes: stack.targetSize, BufferedHeap: math.MaxInt}, stack.watermarks, testOverrides{}),
 			fullAfter:          len(recordsByFlush[0]),
 		}
 		proc = newProcessor(m, records, stack.flushCommitter, testOverrides{}, time.Hour, 0, 0, log.NewNopLogger(), prometheus.NewRegistry())
@@ -864,7 +890,7 @@ func (o fakeTenantOverrides) DataObjBloomDenyList(tenant string) []string { retu
 func TestProcessor_AppendErrors(t *testing.T) {
 	rec := testWindow1.Add(6 * time.Hour)
 	newProc := func(factory *testBuilderFactory) *processor {
-		m := NewMultiObjectBuilder(factory, math.MaxInt, newTestWatermarks(), constThreshold(testLateThreshold))
+		m := NewMultiObjectBuilder(factory, noLimits, newTestWatermarks(), constThreshold(testLateThreshold))
 		return newProcessor(m, make(chan *kgo.Record), &mockFlushCommitter{}, testOverrides{}, time.Hour, 0, 0, log.NewNopLogger(), prometheus.NewRegistry())
 	}
 	newRecord := func(t *testing.T, offset int64) *kgo.Record {
@@ -901,7 +927,7 @@ func TestProcessor_AppendErrors(t *testing.T) {
 
 	t.Run("does not count the record as processed when the error is unrecoverable", func(t *testing.T) {
 		watermarks := newBucketWatermarks(failingBucket{Bucket: objstore.NewInMemBucket(), err: errors.New("boom")})
-		m := NewMultiObjectBuilder(newTestBuilderFactory(), math.MaxInt, watermarks, constThreshold(testLateThreshold))
+		m := NewMultiObjectBuilder(newTestBuilderFactory(), noLimits, watermarks, constThreshold(testLateThreshold))
 		p := newProcessor(m, make(chan *kgo.Record), &mockFlushCommitter{}, testOverrides{}, time.Hour, 0, 0, log.NewNopLogger(), prometheus.NewRegistry())
 		p.lastOffset = 3
 
@@ -929,7 +955,7 @@ func TestProcessor_CommitDroppedRecords(t *testing.T) {
 	newProc := func(t *testing.T, fc flushCommitter, interval time.Duration, records chan *kgo.Record) (*processor, *mockMultiBuilder) {
 		bucket := objstore.NewInMemBucket()
 		writeTestWatermark(t, bucket, "dropped", testWindow1, 20)
-		m := &mockMultiBuilder{MultiObjectBuilder: NewMultiObjectBuilder(newTestBuilderFactory(), int(testBuilderCfg.TargetObjectSize), newBucketWatermarks(bucket), testOverrides{})}
+		m := &mockMultiBuilder{MultiObjectBuilder: NewMultiObjectBuilder(newTestBuilderFactory(), bufferLimits(testBuilderCfg), newBucketWatermarks(bucket), testOverrides{})}
 		return newProcessor(m, records, fc, testOverrides{}, 5*time.Minute, time.Hour, interval, log.NewNopLogger(), prometheus.NewRegistry()), m
 	}
 	feed := func(t *testing.T, p *processor, tenant string, offset int64) error {
@@ -1085,7 +1111,7 @@ func TestProcessor_CommitDroppedRecords(t *testing.T) {
 			stack := newRealStack(t)
 			bucket := objstore.NewInMemBucket()
 			writeTestWatermark(t, bucket, "dropped", testWindow1, 20)
-			m := NewMultiObjectBuilder(stack.factory, stack.targetSize, newBucketWatermarks(bucket), testOverrides{})
+			m := NewMultiObjectBuilder(stack.factory, MultiObjectBuilderLimits{BufferedBytes: stack.targetSize, BufferedHeap: math.MaxInt}, newBucketWatermarks(bucket), testOverrides{})
 			p := newProcessor(m, nil, stack.flushCommitter, testOverrides{}, 5*time.Minute, time.Hour, testDroppedRecordsCommitInterval, log.NewNopLogger(), prometheus.NewRegistry())
 			startTestFlushLoop(t.Context(), t, p)
 
@@ -1111,7 +1137,7 @@ func disabledFor(tenants ...string) testOverrides {
 
 func TestProcessor_ExpiredEntries(t *testing.T) {
 	newProc := func(logger log.Logger) (*processor, *MultiObjectBuilder) {
-		m := NewMultiObjectBuilder(newTestBuilderFactory(), 1<<20, newTestWatermarks(), testOverrides{retention: time.Hour})
+		m := NewMultiObjectBuilder(newTestBuilderFactory(), MultiObjectBuilderLimits{BufferedBytes: 1 << 20, BufferedHeap: math.MaxInt}, newTestWatermarks(), testOverrides{retention: time.Hour})
 		return newProcessor(m, nil, &mockFlushCommitter{}, testOverrides{}, time.Hour, 0, 0, logger, prometheus.NewRegistry()), m
 	}
 	expiredRecord := func(t *testing.T, tenant string) *kgo.Record {
@@ -1167,7 +1193,7 @@ func TestProcessor_DisabledTenant(t *testing.T) {
 
 	t.Run("drops the record as processed without decode, ToC read or builder", func(t *testing.T) {
 		factory := newTestBuilderFactory()
-		m := NewMultiObjectBuilder(factory, 1<<20, newBucketWatermarks(failingToCBucket), testOverrides{})
+		m := NewMultiObjectBuilder(factory, MultiObjectBuilderLimits{BufferedBytes: 1 << 20, BufferedHeap: math.MaxInt}, newBucketWatermarks(failingToCBucket), testOverrides{})
 		p := newProc(m, disabledFor("off"), log.NewNopLogger())
 
 		rec := &kgo.Record{Key: []byte("off"), Value: undecodableValue, Offset: 7, Timestamp: now}

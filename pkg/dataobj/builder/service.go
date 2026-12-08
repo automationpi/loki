@@ -80,6 +80,7 @@ func logsobjBuilderConfig(cfg Config) logsobj.BuilderBaseConfig {
 	// The dataobj-builder always drops duplicates for new objects
 	logsCfg.DropDuplicates = true
 	logsCfg.SortParallelism = cfg.SortParallelism
+	logsCfg.LimitSectionHeap = true
 	return logsCfg
 }
 
@@ -215,7 +216,7 @@ func New(kafkaCfg kafka.Config, cfg Config, uploaderCfg dataobj_uploader.Config,
 	)
 	watermarks := newWatermarkCache(cfg.Topic, partitionID, idxBucket, NewWatermarkMetrics(reg))
 	processor := newProcessor(
-		NewMultiObjectBuilder(builderFactory, int(cfg.LogsobjBuilder.TargetObjectSize), watermarks, retentionOverrides(overrides, retentionEnabled)),
+		NewMultiObjectBuilder(builderFactory, bufferLimits(cfg.LogsobjBuilder), watermarks, retentionOverrides(overrides, retentionEnabled)),
 		records,
 		flushCommitter,
 		overrides,
@@ -343,4 +344,19 @@ func (s *Service) initResumeOffset(ctx context.Context) error {
 		b.Wait()
 	}
 	return lastErr
+}
+
+// bufferLimits returns the limits of the group of builders.
+//
+// The limit on the heap is TargetObjectSize times the compression ratio, times
+// 1.5. Without the factor, the buffered heap of ordinary lines would trip the
+// limit before the size estimate does, and the builder would flush more often.
+// Only small records hold enough heap to trip the limit first. A ratio below
+// one counts as one.
+func bufferLimits(cfg logsobj.BuilderBaseConfig) MultiObjectBuilderLimits {
+	target := int(cfg.TargetObjectSize)
+	return MultiObjectBuilderLimits{
+		BufferedBytes: target,
+		BufferedHeap:  target * max(cfg.EstimatedCompressionRatio, 1) * 3 / 2,
+	}
 }
